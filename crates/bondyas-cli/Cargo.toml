@@ -1,0 +1,12 @@
+[package]
+name = "bondyas-cli"
+edition = "2024"
+version = "0.1.0"
+license = "MIT"
+
+[dependencies]
+bondyas-core = { path = "../bondyas-core" }
+
+[[bin]]
+name = "bondyas"
+path = "src/main.rs"
