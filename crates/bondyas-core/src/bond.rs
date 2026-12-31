@@ -28,30 +28,35 @@ impl Rfr<'_> {
             360.
         };
         let mut x = cal.roll(a, Roll::Preceding)?;
-        let mut intervals = Vec::new();
+        let freeze = cal.shift(b, -1 - i32::from(self.lockout))?;
+        if freeze < x {
+            return Err(Error::Terms);
+        }
+        let mut obs = cal.shift(x, -i32::from(self.lookback))?;
+        let mut fixing = obs;
+        let mut log = Sum::default();
         while x < b {
             let y = cal.shift(x, 1)?;
-            let obs = cal.shift(x, -i32::from(self.lookback))?;
+            if x <= freeze {
+                fixing = obs;
+            }
+            let next = if self.lookback == 0 {
+                y
+            } else {
+                cal.shift(obs, 1)?
+            };
             let weight = if self.observation_shift {
                 if x < a || y > b {
                     return Err(Error::Schedule);
                 }
-                obs.until(cal.shift(obs, 1)?)
+                obs.until(next)
             } else {
                 x.max(a).until(y.min(b))
             };
-            intervals.push((obs, weight));
+            let r = self.rates.get(&fixing).ok_or(Error::MissingRate(fixing))?;
+            log.add(finite((r * weight as f64 / denom).ln_1p())?);
             x = y;
-        }
-        let freeze = intervals
-            .len()
-            .checked_sub(1 + self.lockout as usize)
-            .ok_or(Error::Terms)?;
-        let mut log = Sum::default();
-        for (i, (_, weight)) in intervals.iter().enumerate() {
-            let date = intervals[i.min(freeze)].0;
-            let r = self.rates.get(&date).ok_or(Error::MissingRate(date))?;
-            log.add(finite((r * *weight as f64 / denom).ln_1p())?);
+            obs = next;
         }
         finite(log.get().exp_m1() + self.margin * a.until(b) as f64 / denom)
     }
@@ -160,7 +165,7 @@ impl Bond<'_> {
             return Err(Error::Terms);
         }
         let mut outstanding = 100.;
-        let mut flows = Vec::new();
+        let mut flows = Vec::with_capacity(periods.len());
         let mut accrued = Sum::default();
         let mut time = Sum::default();
         for p in periods {
@@ -178,6 +183,9 @@ impl Bond<'_> {
             }
             let face = outstanding;
             outstanding -= repay;
+            if settle < p.end {
+                time.add(p.fraction(settle.max(p.start), p.end, Basis::Icma)?)
+            }
             if p.payment <= settle {
                 continue;
             }
@@ -229,9 +237,6 @@ impl Bond<'_> {
                     }
                 };
                 accrued.add(part - if detached { full } else { 0. });
-            }
-            if settle < p.end {
-                time.add(p.fraction(settle.max(p.start), p.end, Basis::Icma)?)
             }
             let street = if settle >= p.end {
                 settle.until(p.payment) as f64 / 365.

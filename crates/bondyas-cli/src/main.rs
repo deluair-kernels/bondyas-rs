@@ -1,12 +1,18 @@
 #![forbid(unsafe_code)]
+mod history;
 use bondyas_core::*;
 use std::error::Error as StdError;
 use std::io::{self, Write};
 
 fn run() -> std::result::Result<(), Box<dyn StdError>> {
     let args: Vec<_> = std::env::args().skip(1).collect();
+    if let [mode, path] = args.as_slice()
+        && mode == "history"
+    {
+        return history::run(path);
+    }
     let [mode, issue, maturity, settle, coupon, frequency, value] = args.as_slice() else {
-        return Err("usage: bondyas price|yield ISSUE MATURITY SETTLEMENT COUPON FREQUENCY VALUE (ISO dates, decimal rates)".into());
+        return Err("usage: bondyas history FILE or bondyas price|yield|simple-price|simple-yield ISSUE MATURITY SETTLEMENT COUPON FREQUENCY VALUE (ISO dates, decimal rates)".into());
     };
     let cal = Calendar::default();
     let bond = Bond {
@@ -27,11 +33,16 @@ fn run() -> std::result::Result<(), Box<dyn StdError>> {
     };
     let cf = bond.cashflows(settle.parse()?)?;
     let y = match mode.as_str() {
-        "price" => value.parse()?,
+        "price" | "simple-price" => value.parse()?,
+        "simple-yield" => cf.simple_yield(value.parse()?)?,
         "yield" => cf.ytm(value.parse()?)?,
-        _ => return Err("expected price or yield".into()),
+        _ => return Err("unknown quote mode".into()),
     };
-    let r = cf.risk(y)?;
+    let r = if mode.starts_with("simple-") {
+        cf.simple_risk(y)?
+    } else {
+        cf.risk(y)?
+    };
     let mut out = io::stdout().lock();
     writeln!(
         out,

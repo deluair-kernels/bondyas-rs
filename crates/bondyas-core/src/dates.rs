@@ -115,7 +115,7 @@ impl Calendar {
             -1
         };
         let a = self.shift(d, n)?;
-        if a.1 != d.1 && matches!(r, ModifiedFollowing | ModifiedPreceding) {
+        if (a.0, a.1) != (d.0, d.1) && matches!(r, ModifiedFollowing | ModifiedPreceding) {
             self.shift(d, -n)
         } else {
             Ok(a)
@@ -138,6 +138,11 @@ pub enum Stub {
     LongFirst,
     ShortLast,
     LongLast,
+    /// Unadjusted coupon dates bounding the regular interior grid.
+    Both {
+        first: Date,
+        penultimate: Date,
+    },
 }
 #[derive(Clone, Copy, Debug)]
 pub struct Schedule {
@@ -156,7 +161,8 @@ pub struct Period {
     pub end: Date,
     pub payment: Date,
     pub ex: Date,
-    refs: Vec<Date>,
+    refs: [Date; 3],
+    ref_count: usize,
     freq: u8,
     terminal: bool,
 }
@@ -174,7 +180,7 @@ impl Period {
             Act360 => n / 360.,
             Act365F => n / 365.,
             Icma => {
-                self.refs
+                self.refs[..self.ref_count]
                     .windows(2)
                     .map(|w| a.max(w[0]).until(b.min(w[1])).max(0) as f64 / w[0].until(w[1]) as f64)
                     .sum::<f64>()
@@ -222,41 +228,79 @@ impl Schedule {
         if self.issue >= self.maturity || self.frequency == 0 || 12 % self.frequency != 0 {
             return Err(Error::Schedule);
         }
-        let front = matches!(self.stub, ShortFirst | LongFirst);
-        let (anchor, limit, sign) = if front {
-            (self.maturity, self.issue, -1)
-        } else {
-            (self.issue, self.maturity, 1)
-        };
-        if self.eom && !anchor.eom() {
-            return Err(Error::Schedule);
-        }
-        let mut grid = vec![anchor];
-        let mut k = 1;
-        let irregular = loop {
-            let d = anchor.months(sign * k * (12 / self.frequency as i32), self.eom)?;
-            grid.push(d);
-            if (front && d <= limit) || (!front && d >= limit) {
-                break d != limit;
+        let step = 12 / i32::from(self.frequency);
+        let (grid, merge_first, merge_last) = if let Both { first, penultimate } = self.stub {
+            if first <= self.issue || penultimate < first || penultimate >= self.maturity {
+                return Err(Error::Schedule);
             }
-            k += 1;
+            let span = 12 * (penultimate.0 - first.0) + penultimate.1 - first.1;
+            if span % step != 0 {
+                return Err(Error::Schedule);
+            }
+            let count = span / step;
+            // Anchor on the longer day to retain the roll through February.
+            let (anchor, offset) = if first.2 >= penultimate.2 {
+                (first, 0)
+            } else {
+                (penultimate, count)
+            };
+            let at = |k| anchor.months((k - offset) * step, self.eom);
+            if at(0)? != first || at(count)? != penultimate {
+                return Err(Error::Schedule);
+            }
+            let left = at(-1)? > self.issue;
+            let right = at(count + 1)? < self.maturity;
+            let start = -1 - i32::from(left);
+            let end = count + 1 + i32::from(right);
+            if at(start)? > self.issue || at(end)? < self.maturity {
+                return Err(Error::Schedule);
+            }
+            (
+                (start..=end).map(at).collect::<Result<Vec<_>>>()?,
+                left,
+                right,
+            )
+        } else {
+            let front = matches!(self.stub, ShortFirst | LongFirst);
+            let (anchor, limit, sign) = if front {
+                (self.maturity, self.issue, -1)
+            } else {
+                (self.issue, self.maturity, 1)
+            };
+            if self.eom && !anchor.eom() {
+                return Err(Error::Schedule);
+            }
+            let mut grid = vec![anchor];
+            let mut k = 1;
+            let irregular = loop {
+                let d = anchor.months(sign * k * step, self.eom)?;
+                grid.push(d);
+                if (front && d <= limit) || (!front && d >= limit) {
+                    break d != limit;
+                }
+                k += 1;
+            };
+            if front {
+                grid.reverse()
+            }
+            (
+                grid,
+                irregular && matches!(self.stub, LongFirst),
+                irregular && matches!(self.stub, LongLast),
+            )
         };
-        if front {
-            grid.reverse()
-        }
-        let mut result = Vec::new();
+        let mut result: Vec<Period> = Vec::with_capacity(grid.len() - 1);
         let mut i = 0;
         while i + 1 < grid.len() {
-            let merge = irregular
-                && grid.len() > 2
-                && ((matches!(self.stub, LongFirst) && i == 0)
-                    || (matches!(self.stub, LongLast) && i + 3 == grid.len()));
+            let merge =
+                grid.len() > 2 && ((merge_first && i == 0) || (merge_last && i + 3 == grid.len()));
             let j = i + 1 + usize::from(merge);
             let start = self.issue.max(grid[i]);
             let end = self.maturity.min(grid[j]);
             let payment = cal.roll(end, self.roll)?;
             let ex = cal.shift(payment, -i32::from(self.ex_days))?;
-            if payment <= start || ex < start {
+            if payment <= start || ex < start || result.last().is_some_and(|p| p.payment >= payment)
+            {
                 return Err(Error::Schedule);
             }
             result.push(Period {
@@ -264,7 +308,8 @@ impl Schedule {
                 end,
                 payment,
                 ex,
-                refs: grid[i..=j].to_vec(),
+                refs: [grid[i], grid[i + 1], grid[j]],
+                ref_count: j - i + 1,
                 freq: self.frequency,
                 terminal: end == self.maturity,
             });

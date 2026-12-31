@@ -66,24 +66,29 @@ impl Curve {
     }
 }
 /// Continuous discount exponent. Safeguard Newton with a monotone bracket.
-fn solve(legs: &[(f64, f64)], target: f64) -> Result<f64> {
-    if finite(target)? <= 0. || legs.is_empty() {
+fn solve(legs: impl Iterator<Item = (f64, f64)> + Clone, target: f64) -> Result<f64> {
+    if finite(target)? <= 0. {
         return Err(Error::Domain);
     }
-    if legs
-        .iter()
-        .any(|&(t, c)| t <= 0. || !t.is_finite() || !c.is_finite() || c < 0.)
-    {
-        return Err(Error::AmbiguousYield);
+    let mut first = f64::INFINITY;
+    for (t, c) in legs.clone() {
+        if t <= 0. || !t.is_finite() || !c.is_finite() || c < 0. {
+            return Err(Error::AmbiguousYield);
+        }
+        if c > 0. {
+            first = first.min(t);
+        }
     }
-    if legs.iter().all(|p| p.1 == 0.) {
+    if !first.is_finite() {
         return Err(Error::NoRoot);
     }
-    let (mut lo, mut hi, mut x) = (-1024., 1024., 0.04);
+    // Even the earliest positive leg decays by more than the f64 dynamic range.
+    let bound = 1600. / first;
+    let (mut lo, mut hi, mut x) = (-bound, bound, 0.04_f64.min(bound / 2.));
     for _ in 0..128 {
         let mut pv = Sum::default();
         let mut duration = Sum::default();
-        for &(t, c) in legs {
+        for (t, c) in legs.clone() {
             if c == 0. {
                 continue;
             }
@@ -154,10 +159,48 @@ impl Cashflows {
             dv01: finite(modified * dirty * 1e-4)?,
         })
     }
+    fn final_payment(&self) -> Result<(f64, f64)> {
+        let [p] = self.flows.as_slice() else {
+            return Err(Error::Terms);
+        };
+        if finite(p.street)? <= 0. || finite(p.amount())? <= 0. {
+            return Err(Error::Domain);
+        }
+        Ok((p.street, p.amount()))
+    }
+    /// Simple-interest quotation for a single remaining payment on ICMA time.
+    pub fn simple_risk(&self, y: f64) -> Result<Risk> {
+        let (t, amount) = self.final_payment()?;
+        let q = finite(1. + t * y)?;
+        if q <= 0. {
+            return Err(Error::Domain);
+        }
+        let dirty = finite(amount / q)?;
+        let modified = finite(t / q)?;
+        Ok(Risk {
+            dirty,
+            clean: finite(dirty - self.accrued)?,
+            macaulay: t,
+            modified,
+            convexity: finite(2. * modified * modified)?,
+            dv01: finite(1e-4 * dirty * modified)?,
+        })
+    }
+    pub fn simple_yield(&self, clean: f64) -> Result<f64> {
+        let (t, amount) = self.final_payment()?;
+        let dirty = finite(clean + self.accrued)?;
+        if dirty <= 0. {
+            return Err(Error::Domain);
+        }
+        finite((amount - dirty) / dirty / t)
+    }
     pub fn ytm(&self, clean: f64) -> Result<f64> {
         let f = self.frequency()?;
-        let legs: Vec<_> = self.flows.iter().map(|p| (p.street, p.amount())).collect();
-        let y = finite(f * (solve(&legs, clean + self.accrued)? / f).exp_m1())?;
+        let legs = self.flows.iter().map(|p| (p.street, p.amount()));
+        Self::invert(f, legs, clean + self.accrued)
+    }
+    fn invert(f: f64, legs: impl Iterator<Item = (f64, f64)> + Clone, target: f64) -> Result<f64> {
+        let y = finite(f * (solve(legs, target)? / f).exp_m1())?;
         if y <= -f {
             return Err(Error::NoRoot);
         }
@@ -170,6 +213,9 @@ impl Cashflows {
         options: &[OptionDate],
         include_puts: bool,
     ) -> Result<(Date, f64)> {
+        if self.flows.windows(2).any(|w| w[0].date >= w[1].date) {
+            return Err(Error::Schedule);
+        }
         let mut worst = (
             self.flows.last().ok_or(Error::Terms)?.date,
             self.ytm(clean)?,
@@ -183,14 +229,15 @@ impl Cashflows {
             }
             let i = self
                 .flows
+                .binary_search_by_key(&option.date, |p| p.date)
+                .map_err(|_| Error::Schedule)?;
+            let flow = self.flows[i];
+            let redemption = flow.interest + flow.outstanding * option.price / 100.;
+            let legs = self.flows[..i]
                 .iter()
-                .position(|p| p.date == option.date)
-                .ok_or(Error::Schedule)?;
-            let mut scenario = self.clone();
-            scenario.flows.truncate(i + 1);
-            let flow = &mut scenario.flows[i];
-            flow.principal = flow.outstanding * option.price / 100.;
-            let y = scenario.ytm(clean)?;
+                .map(|p| (p.street, p.amount()))
+                .chain(std::iter::once((flow.street, redemption)));
+            let y = Self::invert(self.frequency()?, legs, clean + self.accrued)?;
             if y < worst.1 {
                 worst = (option.date, y)
             }
@@ -198,6 +245,7 @@ impl Cashflows {
         Ok(worst)
     }
     pub fn pv(&self, curve: &Curve, z: f64) -> Result<f64> {
+        finite(z)?;
         let mut sum = Sum::default();
         for p in &self.flows {
             sum.add(p.amount() * (-(curve.rate(p.years)? + z) * p.years).exp())
@@ -210,7 +258,7 @@ impl Cashflows {
             .iter()
             .map(|p| Ok((p.years, p.amount() * curve.discount(p.years)?)))
             .collect::<Result<Vec<_>>>()?;
-        solve(&legs, clean + self.accrued)
+        solve(legs.into_iter(), clean + self.accrued)
     }
     /// Both benchmark curves contain nominal yields on the bond quote basis.
     /// Annuity is the discounted floating-leg accrual per unit of notional.
@@ -243,7 +291,12 @@ impl Cashflows {
             return Err(Error::Terms);
         }
         let target = finite(clean + self.accrued)?;
-        if target <= 0. || self.flows.iter().any(|p| p.amount() < 0.) {
+        if target <= 0.
+            || self
+                .flows
+                .iter()
+                .any(|p| !p.amount().is_finite() || p.amount() < 0.)
+        {
             return Err(Error::Domain);
         }
         let mut lo = f64::NEG_INFINITY;
@@ -253,18 +306,29 @@ impl Cashflows {
             }
             lo = lo.max(-finite(r)? - 1. / a);
         }
-        let mut hi = 1024.;
-        for _ in 0..160 {
-            let mid = (lo + hi) / 2.;
-            let mut df = 1.;
+        let value = |margin: f64| {
+            let mut log = Sum::default();
             let mut pv = Sum::default();
             for (p, &(r, a)) in self.flows.iter().zip(forwards) {
-                df /= 1. + (r + mid) * a;
-                pv.add(p.amount() * df);
+                log.add(((r + margin) * a).ln_1p());
+                if p.amount() > 0. {
+                    pv.add(p.amount() * (-(log.0 + log.1)).exp());
+                }
             }
-            let v = pv.get();
-            if (v - target).abs() < target * 2e-14 {
+            pv.get()
+        };
+        let mut hi = lo.max(0.) + 1.;
+        while value(hi) > target {
+            hi = finite(hi * 2.)?;
+        }
+        for _ in 0..160 {
+            let mid = lo / 2. + hi / 2.;
+            let v = value(mid);
+            if (v - target).abs() <= target * 2e-14 {
                 return Ok(mid);
+            }
+            if mid == lo || mid == hi {
+                break;
             }
             if v > target || !v.is_finite() {
                 lo = mid
@@ -279,14 +343,14 @@ impl Cashflows {
         if keys.iter().any(|t| !t.is_finite() || *t < 0.) || keys.windows(2).any(|w| w[0] >= w[1]) {
             return Err(Error::Curve);
         }
-        let price = self.pv(curve, z)?;
-        if price <= 0. {
-            return Err(Error::Domain);
-        }
+        finite(z)?;
+        let mut pv = Sum::default();
         let mut sums: [Sum; 11] = std::array::from_fn(|_| Sum::default());
         for p in &self.flows {
             let t = p.years;
-            let v = t * p.amount() * (-(curve.rate(t)? + z) * t).exp() / price;
+            let discounted = p.amount() * (-(curve.rate(t)? + z) * t).exp();
+            pv.add(discounted);
+            let v = t * discounted;
             let i = keys.partition_point(|k| *k < t);
             if i == 0 || i == 11 {
                 sums[i.min(10)].add(v)
@@ -296,7 +360,11 @@ impl Cashflows {
                 sums[i].add(v * w)
             }
         }
-        let out = sums.map(Sum::get);
+        let price = finite(pv.get())?;
+        if price <= 0. {
+            return Err(Error::Domain);
+        }
+        let out = sums.map(|sum| sum.get() / price);
         if out.iter().any(|x| !x.is_finite()) {
             return Err(Error::Domain);
         }

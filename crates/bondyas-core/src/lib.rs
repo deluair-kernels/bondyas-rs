@@ -1,4 +1,6 @@
 #![forbid(unsafe_code)]
+mod batch;
+pub use batch::*;
 mod bond;
 mod dates;
 mod pricing;
